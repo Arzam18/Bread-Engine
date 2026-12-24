@@ -1,16 +1,26 @@
 #pragma once
 
-#if defined(__AVX512F__)
+// Bread's NNUE kernels use the AVX2 intrinsic API. On AArch64, SIMDe maps
+// that API onto native NEON operations. The optional DotProd target below
+// specializes the hottest byte-dot-product operation with ARM SDOT.
+#if defined(__aarch64__) || defined(_M_ARM64)
+    #ifndef SIMDE_ENABLE_NATIVE_ALIASES
+        #define SIMDE_ENABLE_NATIVE_ALIASES
+    #endif
+    #include <arm_neon.h>
+    #include <simde/x86/avx2.h>
+    #define USE_AVX2
+#elif defined(__AVX512F__)
     #define USE_AVX512
     #define HAS_VNNI512 __AVX512VNNI__
+    #include <immintrin.h>
 #elif defined(__AVX2__)
     #define USE_AVX2
     // #define HAS_VNNI256 __AVXVNNI__
+    #include <immintrin.h>
 #else
-    #error "bread requires the AVX2 instruction set to run."
+    #error "Bread requires AVX2/AVX-512 on x86 or AArch64 NEON via SIMDe."
 #endif
-
-#include <immintrin.h>
 
 #ifdef USE_AVX512
     using vec_int8 = __m512i;
@@ -308,14 +318,48 @@
     }
 
     inline vec_int32 slli_epi16(vec_int32 v, int i) {
-        return _mm256_slli_epi16(v, i);
+        #if defined(__aarch64__) || defined(_M_ARM64)
+            // SIMDe maps immediate-only NEON shifts to vshlq_n_* helpers,
+            // which require a compile-time constant. Bread's wrapper takes
+            // a runtime int, so use the variable-count AVX2 equivalent.
+            return _mm256_sll_epi16(v, _mm_cvtsi32_si128(i));
+        #else
+            return _mm256_slli_epi16(v, i);
+        #endif
     }
 
     inline vec_int32 srai_epi32(vec_int32 v, int i) {
-        return _mm256_srai_epi32(v, i);
+        #if defined(__aarch64__) || defined(_M_ARM64)
+            return _mm256_sra_epi32(v, _mm_cvtsi32_si128(i));
+        #else
+            return _mm256_srai_epi32(v, i);
+        #endif
     }
 
-    #ifdef HAS_VNNI256
+    #if defined(__aarch64__) && defined(__ARM_FEATURE_DOTPROD)
+        // The L1 sparse NNUE kernel feeds unsigned activations (pairwise
+        // screlu output is 0..126) and signed int8 weights to this operation.
+        // This keeps the non-saturating SDOT arithmetic equivalent to the
+        // AVX-VNNI byte dot product and the baseline pairwise fallback. A
+        // 256-bit SIMDe value consists of two 128-bit NEON halves; each SDOT
+        // updates four 32-bit accumulators.
+        inline vec_int32 dpbusd_epi32(vec_int32 sum, vec_int8 v1, vec_int8 v2) {
+            simde__m256i_private sum_private = simde__m256i_to_private(sum);
+            const simde__m256i_private v1_private = simde__m256i_to_private(v1);
+            const simde__m256i_private v2_private = simde__m256i_to_private(v2);
+
+            for (int half = 0; half < 2; ++half) {
+                simde__m128i_private accum = simde__m128i_to_private(sum_private.m128i[half]);
+                const simde__m128i_private input = simde__m128i_to_private(v1_private.m128i[half]);
+                const simde__m128i_private weights = simde__m128i_to_private(v2_private.m128i[half]);
+
+                accum.neon_i32 = vdotq_s32(accum.neon_i32, input.neon_u8, weights.neon_i8);
+                sum_private.m128i[half] = simde__m128i_from_private(accum);
+            }
+
+            return simde__m256i_from_private(sum_private);
+        }
+    #elif defined(HAS_VNNI256)
         inline vec_int32 dpbusd_epi32(vec_int32 sum, vec_int8 v1, vec_int8 v2) {
             return _mm256_dpbusd_epi32(sum, v1, v2);
         }
