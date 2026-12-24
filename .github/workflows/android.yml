@@ -305,11 +305,28 @@ jobs:
               args = entry.get('arguments') or shlex.split(entry['command'])
               compiler_arg = Path(args[0])
               compiler_name = compiler_arg.name
-              if not compiler_name.startswith(f'aarch64-linux-android{api}-clang++'):
-                  raise SystemExit(f'Wrong API/target compiler for {source}: {compiler_name}')
 
-              # NDK target wrappers may be symlinks to clang++; validate the
-              # wrapper name before resolving it, then ensure it stays in NDK.
+              # CMake's Android NDK toolchain commonly records the generic
+              # clang++ driver plus an explicit --target flag in
+              # compile_commands.json. Accept that form as well as the
+              # API-specific aarch64-linux-android24-clang++ wrapper.
+              target = None
+              for index, arg in enumerate(args):
+                  if arg.startswith('--target='):
+                      target = arg.split('=', 1)[1]
+                      break
+                  if arg in ('--target', '-target') and index + 1 < len(args):
+                      target = args[index + 1]
+                      break
+              wrapper_ok = compiler_name.startswith(f'aarch64-linux-android{api}-clang++')
+              target_ok = target == f'aarch64-linux-android{api}'
+              if not (wrapper_ok or (compiler_name in ('clang++', 'clang++-bin') and target_ok)):
+                  raise SystemExit(
+                      f'Wrong API/target compiler for {source}: {compiler_name}, target={target}'
+                  )
+
+              # Resolve generic clang++ through PATH and require the actual
+              # driver to live inside this NDK installation.
               compiler = compiler_arg
               if not compiler.is_absolute():
                   resolved = shutil.which(str(compiler))
