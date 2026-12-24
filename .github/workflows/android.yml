@@ -1,0 +1,476 @@
+name: Build Bread Android ARM64 (NEON + DotProd)
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - '.github/workflows/android.yml'
+      - 'CMakeLists.txt'
+      - 'Makefile'
+      - 'src/**'
+      - 'version.txt'
+      - 'neural_networks/**'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build Bread ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: NEON
+            variant: neon
+            arch: armv8-a
+            artifact: bread-neon-arm64
+          - name: DotProd
+            variant: dotprod
+            arch: armv8.2-a+dotprod
+            artifact: bread-dotprod-arm64
+
+    env:
+      ANDROID_API: '24'
+      NDK_REVISION: '27.2.12479018'
+      BREAD_VERSION: '4.0.0'
+      MODEL_DIR: 'neural_networks/NNUE_(768x8_1536pw)x2_(16dual_1)x8'
+
+    steps:
+      - name: Checkout Bread source and repository NNUE
+        uses: actions/checkout@v4
+        with:
+          lfs: true
+          submodules: recursive
+
+      - name: Validate source and repository NNUE files
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          actual_version="$(tr -d '\r\n' < version.txt)"
+          if [[ "$actual_version" != "$BREAD_VERSION" ]]; then
+            echo "ERROR: Expected Bread ${BREAD_VERSION}; found ${actual_version}."
+            exit 1
+          fi
+
+          grep -Fq 'NNUE_(768x8_1536pw)x2_(16dual_1)x8' CMakeLists.txt || {
+            echo 'ERROR: CMake NNUE model path does not match this workflow.'
+            exit 1
+          }
+
+          require_size() {
+            local path="$1"
+            local expected="$2"
+            if [[ ! -s "$path" ]]; then
+              echo "ERROR: Required network component is missing: $path"
+              echo 'The network is not included in the source ZIP; ensure all six production components are committed to your repository (and LFS files are checked out).'
+              exit 1
+            fi
+            local actual
+            actual="$(stat -c '%s' "$path")"
+            if [[ "$actual" != "$expected" ]]; then
+              echo "ERROR: Unexpected network component size: $path"
+              echo "Expected: $expected bytes"
+              echo "Actual:   $actual bytes"
+              exit 1
+            fi
+          }
+
+          require_size "$MODEL_DIR/feature_transformer/weights.bin" 18874368
+          require_size "$MODEL_DIR/feature_transformer/bias.bin" 3072
+          require_size "$MODEL_DIR/layer_1/weights.bin" 196608
+          require_size "$MODEL_DIR/layer_1/bias.bin" 512
+          require_size "$MODEL_DIR/layer_2/weights.bin" 512
+          require_size "$MODEL_DIR/layer_2/bias.bin" 32
+
+          MODEL_FILES=(
+            "$MODEL_DIR/feature_transformer/weights.bin"
+            "$MODEL_DIR/feature_transformer/bias.bin"
+            "$MODEL_DIR/layer_1/weights.bin"
+            "$MODEL_DIR/layer_1/bias.bin"
+            "$MODEL_DIR/layer_2/weights.bin"
+            "$MODEL_DIR/layer_2/bias.bin"
+          )
+          sha256sum "${MODEL_FILES[@]}" | tee nnue-model.sha256
+
+          {
+            echo '### Bread Android ARM64 build'
+            echo "- Engine: Bread ${BREAD_VERSION}"
+            echo "- ABI: arm64-v8a"
+            echo "- Android API: ${ANDROID_API}"
+            echo '- Network: repository copy, six components size-validated'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Install build tools and SIMDe
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          # Disable only the unrelated Microsoft apt feed if it blocks the
+          # Ubuntu package refresh on a hosted runner.
+          sudo python3 - <<'PY'
+          from pathlib import Path
+          import re
+
+          candidates = [Path('/etc/apt/sources.list')]
+          source_dir = Path('/etc/apt/sources.list.d')
+          if source_dir.is_dir():
+              candidates.extend(p for p in source_dir.iterdir() if p.is_file())
+
+          for path in candidates:
+              if not path.is_file():
+                  continue
+              try:
+                  content = path.read_text(encoding='utf-8').replace('\r\n', '\n')
+              except (OSError, UnicodeError):
+                  continue
+              if 'packages.microsoft.com' not in content:
+                  continue
+              if path.suffix == '.sources':
+                  parts = re.split(r'(\n[ \t]*\n)', content)
+                  kept = []
+                  for i in range(0, len(parts), 2):
+                      stanza = parts[i]
+                      separator = parts[i + 1] if i + 1 < len(parts) else ''
+                      if 'packages.microsoft.com' not in stanza:
+                          kept.extend((stanza, separator))
+                  updated = ''.join(kept)
+              else:
+                  updated = ''.join(
+                      line for line in content.splitlines(keepends=True)
+                      if 'packages.microsoft.com' not in line
+                  )
+              if updated.strip():
+                  path.write_text(updated, encoding='utf-8')
+              else:
+                  path.unlink()
+          PY
+
+          sudo apt-get update \
+            -o Acquire::Retries=3 \
+            -o Acquire::http::Timeout=30 \
+            -o Acquire::https::Timeout=30
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build file binutils python3 libsimde-dev
+
+          test -s /usr/include/simde/x86/avx2.h
+          SIMDE_ROOT="$RUNNER_TEMP/simde-include"
+          mkdir -p "$SIMDE_ROOT"
+          cp -a /usr/include/simde "$SIMDE_ROOT/"
+          test -s "$SIMDE_ROOT/simde/x86/avx2.h"
+          echo "SIMDE_INCLUDE_DIR=$SIMDE_ROOT" >> "$GITHUB_ENV"
+          dpkg-query -W -f='${Version}\n' libsimde-dev | tee simde-version.txt
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK and NDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: |
+            ndk;27.2.12479018
+
+      - name: Set NDK compiler paths
+        shell: bash
+        run: |
+          set -euo pipefail
+          NDK="$ANDROID_SDK_ROOT/ndk/$NDK_REVISION"
+          NDK_BIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          test -x "$NDK_BIN/aarch64-linux-android${ANDROID_API}-clang++"
+          test -x "$NDK_BIN/llvm-readelf"
+          test -x "$NDK_BIN/llvm-objdump"
+          echo "ANDROID_NDK_HOME=$NDK" >> "$GITHUB_ENV"
+          echo "NDK_BIN=$NDK_BIN" >> "$GITHUB_ENV"
+          echo "ANDROID_CXX=$NDK_BIN/aarch64-linux-android${ANDROID_API}-clang++" >> "$GITHUB_ENV"
+
+      - name: Verify ARM target and compile SIMD probe
+        shell: bash
+        env:
+          TARGET_ARCH: ${{ matrix.arch }}
+          VARIANT: ${{ matrix.variant }}
+        run: |
+          set -euo pipefail
+
+          COMPILER_MACROS="$(printf '\n' | "$ANDROID_CXX" \
+            -march="$TARGET_ARCH" -mtune=cortex-a76 -dM -E -x c++ -)"
+          grep -q '^#define __aarch64__' <<< "$COMPILER_MACROS"
+          grep -q '^#define __ARM_NEON' <<< "$COMPILER_MACROS"
+
+          if [[ "$VARIANT" == dotprod ]]; then
+            grep -q '^#define __ARM_FEATURE_DOTPROD' <<< "$COMPILER_MACROS"
+          elif grep -q '^#define __ARM_FEATURE_DOTPROD' <<< "$COMPILER_MACROS"; then
+            echo 'ERROR: baseline NEON unexpectedly enabled DotProd.'
+            exit 1
+          fi
+
+          PROBE="$RUNNER_TEMP/bread-simd-probe.cpp"
+          ASM="$RUNNER_TEMP/bread-simd-probe.s"
+          cat > "$PROBE" <<'CPP'
+          #include "nnue/nnue.hpp"
+
+          #if !defined(__aarch64__) || !defined(__ARM_NEON)
+          #error "This probe must compile for AArch64 NEON."
+          #endif
+
+          vec_int32 bread_probe_dpbusd(vec_int32 sum, vec_int8 input, vec_int8 weights) {
+              return dpbusd_epi32(sum, input, weights);
+          }
+          vec_int32 bread_probe_shift_left(vec_int32 value) {
+              return slli_epi16(value, 3);
+          }
+          vec_int32 bread_probe_shift_right(vec_int32 value) {
+              return srai_epi32(value, 5);
+          }
+          CPP
+
+          "$ANDROID_CXX" -std=c++20 -O3 -fno-lto \
+            -I"$SIMDE_INCLUDE_DIR" -Isrc -Isrc/nnue -Isrc/extern \
+            -march="$TARGET_ARCH" -mtune=cortex-a76 \
+            -S "$PROBE" -o "$ASM"
+
+          if [[ "$VARIANT" == dotprod ]]; then
+            COUNT="$(grep -Eic '[[:space:]]sdot[[:space:]]' "$ASM" || true)"
+            if [[ "$COUNT" -lt 2 ]]; then
+              echo "ERROR: DotProd probe did not emit both 128-bit SDOT halves (count=$COUNT)."
+              cat "$ASM"
+              exit 1
+            fi
+          else
+            if grep -Eiq '[[:space:]](sdot|udot)[[:space:]]' "$ASM"; then
+              echo 'ERROR: DotProd instruction found in baseline NEON probe.'
+              exit 1
+            fi
+          fi
+
+          echo "SIMD probe passed for $TARGET_ARCH ($VARIANT)."
+
+      - name: Configure Bread for Android ARM64
+        shell: bash
+        env:
+          TARGET_ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          BUILD_DIR="build-${{ matrix.variant }}"
+          cmake -S . -B "$BUILD_DIR" -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM="android-${ANDROID_API}" \
+            -DANDROID_STL=c++_static \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
+            -DCMAKE_CXX_FLAGS="-O3 -I${SIMDE_INCLUDE_DIR} -mtune=cortex-a76" \
+            -DCMAKE_EXE_LINKER_FLAGS='-static-libstdc++' \
+            -Dbread_ARCH="$TARGET_ARCH"
+
+      - name: Verify Android ABI and compilation flags
+        shell: bash
+        env:
+          TARGET_ARCH: ${{ matrix.arch }}
+          VARIANT: ${{ matrix.variant }}
+        run: |
+          set -euo pipefail
+          BUILD_DIR="build-${VARIANT}"
+          grep -Eq '^ANDROID_ABI:[^=]*=arm64-v8a$' "$BUILD_DIR/CMakeCache.txt"
+          grep -Eq '^ANDROID_PLATFORM:[^=]*=android-24$' "$BUILD_DIR/CMakeCache.txt"
+
+          python3 - "$BUILD_DIR/compile_commands.json" "$ANDROID_NDK_HOME" \
+            "$TARGET_ARCH" "$SIMDE_INCLUDE_DIR" "$ANDROID_API" <<'PY'
+          import json
+          import os
+          import shlex
+          import shutil
+          import sys
+          from pathlib import Path
+
+          commands_path = Path(sys.argv[1])
+          ndk = Path(sys.argv[2]).resolve()
+          arch = sys.argv[3]
+          simde = Path(sys.argv[4]).resolve()
+          api = sys.argv[5]
+          ndk_bin = (ndk / 'toolchains/llvm/prebuilt/linux-x86_64/bin').resolve()
+
+          commands = json.loads(commands_path.read_text(encoding='utf-8'))
+          checked = 0
+          for entry in commands:
+              source = Path(entry.get('file', ''))
+              if source.suffix.lower() not in ('.cpp', '.cc', '.cxx', '.c++'):
+                  continue
+              args = entry.get('arguments') or shlex.split(entry['command'])
+              compiler_arg = Path(args[0])
+              compiler_name = compiler_arg.name
+              if not compiler_name.startswith(f'aarch64-linux-android{api}-clang++'):
+                  raise SystemExit(f'Wrong API/target compiler for {source}: {compiler_name}')
+
+              # NDK target wrappers may be symlinks to clang++; validate the
+              # wrapper name before resolving it, then ensure it stays in NDK.
+              compiler = compiler_arg
+              if not compiler.is_absolute():
+                  resolved = shutil.which(str(compiler))
+                  if not resolved:
+                      raise SystemExit(f'Compiler not found: {compiler}')
+                  compiler = Path(resolved)
+              compiler = compiler.resolve()
+              try:
+                  compiler.relative_to(ndk_bin)
+              except ValueError:
+                  raise SystemExit(f'Non-NDK compiler in {source}: {compiler}')
+              if f'-march={arch}' not in args:
+                  raise SystemExit(f'Missing -march={arch} in {source}')
+              if '-mtune=cortex-a76' not in args:
+                  raise SystemExit(f'Missing Cortex-A76 tuning flag in {source}')
+              has_simde_include = any(
+                  arg == f'-I{simde}' or
+                  (arg == '-I' and index + 1 < len(args) and Path(args[index + 1]).resolve() == simde)
+                  for index, arg in enumerate(args)
+              )
+              if not has_simde_include:
+                  raise SystemExit(f'SIMDe include path missing from {source}')
+              forbidden = [a for a in args if a in ('-mthumb', '-march=armv7-a') or a.startswith('--target=armv7')]
+              if forbidden:
+                  raise SystemExit(f'32-bit ARM flags in {source}: {forbidden}')
+              checked += 1
+
+          if not checked:
+              raise SystemExit('No C++ compile commands were checked.')
+          print(f'Validated {checked} Android AArch64 C++ compile commands.')
+          PY
+
+      - name: Build Bread Android ARM64
+        shell: bash
+        run: |
+          set -euo pipefail
+          BUILD_DIR="build-${{ matrix.variant }}"
+          cmake --build "$BUILD_DIR" --target bread_engine --parallel 2 --verbose 2>&1 | tee "$BUILD_DIR/build.log"
+          BIN="$BUILD_DIR/bread_engine_${BREAD_VERSION}"
+          test -s "$BIN"
+          ls -lh "$BIN"
+
+      - name: Verify final Android ELF and instruction set
+        shell: bash
+        env:
+          VARIANT: ${{ matrix.variant }}
+        run: |
+          set -euo pipefail
+          BUILD_DIR="build-${VARIANT}"
+          BIN="$BUILD_DIR/bread_engine_${BREAD_VERSION}"
+          "$NDK_BIN/llvm-readelf" -h "$BIN" > "$BUILD_DIR/elf-header.txt"
+          "$NDK_BIN/llvm-readelf" -l "$BIN" > "$BUILD_DIR/elf-program-headers.txt"
+          "$NDK_BIN/llvm-readelf" -d "$BIN" > "$BUILD_DIR/elf-dynamic.txt"
+          "$NDK_BIN/llvm-objdump" -d "$BIN" > "$BUILD_DIR/disassembly.txt"
+
+          file "$BIN"
+          grep -q 'Class:.*ELF64' "$BUILD_DIR/elf-header.txt"
+          grep -q 'Machine:.*AArch64' "$BUILD_DIR/elf-header.txt"
+          grep -Fq '/system/bin/linker64' "$BUILD_DIR/elf-program-headers.txt"
+          if grep -Fq 'libc++_shared.so' "$BUILD_DIR/elf-dynamic.txt"; then
+            echo 'ERROR: Binary depends on libc++_shared.so.'
+            exit 1
+          fi
+
+          NEON_COUNT="$(grep -Eic '[[:space:]](add|sub|max|min|mul|smull|smlal|sqadd|sqsub|cmeq|smax|smin|fmla|ushll|ushr|shl|sshr|xtn|sqxtn|sqxtun|rev64|zip1|zip2|uzp1|uzp2|tbl|ext|movi|dup)[[:space:]]+v[0-9]+([.][0-9]+[bhsd])?' "$BUILD_DIR/disassembly.txt" || true)"
+          if [[ "$NEON_COUNT" == 0 ]]; then
+            echo 'ERROR: No ARM NEON vector instructions found in the final binary.'
+            exit 1
+          fi
+
+          SDOT_COUNT="$(grep -Eic '[[:space:]](sdot|udot)[[:space:]]' "$BUILD_DIR/disassembly.txt" || true)"
+          if [[ "$VARIANT" == dotprod && "$SDOT_COUNT" == 0 ]]; then
+            echo 'ERROR: DotProd binary contains no SDOT/UDOT instructions.'
+            exit 1
+          fi
+          if [[ "$VARIANT" == neon && "$SDOT_COUNT" != 0 ]]; then
+            echo 'ERROR: Baseline NEON binary unexpectedly contains DotProd instructions.'
+            exit 1
+          fi
+
+          echo "$NEON_COUNT" > "$BUILD_DIR/neon-instruction-count.txt"
+          echo "$SDOT_COUNT" > "$BUILD_DIR/sdot-instruction-count.txt"
+          echo "NEON instruction matches: $NEON_COUNT"
+          echo "SDOT/UDOT instruction count: $SDOT_COUNT"
+
+      - name: Prepare engine-only artifact
+        shell: bash
+        run: |
+          set -euo pipefail
+          BUILD_DIR="build-${{ matrix.variant }}"
+          BIN="$BUILD_DIR/bread_engine_${BREAD_VERSION}"
+          STAGING="$RUNNER_TEMP/bread-${{ matrix.variant }}-artifact"
+          mkdir -p "$STAGING"
+          cp "$BIN" "$STAGING/bread"
+          cp nnue-model.sha256 "$STAGING/nnue-model-files.sha256"
+          cp simde-version.txt "$STAGING/simde-version.txt"
+          cp "$BUILD_DIR/neon-instruction-count.txt" "$STAGING/"
+          cp "$BUILD_DIR/sdot-instruction-count.txt" "$STAGING/"
+          (
+            cd "$STAGING"
+            sha256sum bread > SHA256SUMS.txt
+          )
+          cat > "$STAGING/build-info.txt" <<EOF
+          Engine: Bread
+          Version: ${BREAD_VERSION}
+          Target: Android arm64-v8a
+          Android API: ${ANDROID_API}
+          NDK: r27c (${NDK_REVISION})
+          Variant: ${{ matrix.name }}
+          Architecture: ${{ matrix.arch }}
+          CPU tuning: cortex-a76
+          NNUE: embedded from repository model directory
+          SIMD compatibility: AVX2 API through SIMDe / ARM NEON
+          DotProd kernel: explicit vdotq_s32 / SDOT for the DotProd variant
+          NEON instruction matches: $(cat "$BUILD_DIR/neon-instruction-count.txt")
+          SDOT/UDOT instruction count: $(cat "$BUILD_DIR/sdot-instruction-count.txt")
+          SIMDe package: $(cat simde-version.txt)
+          Source commit: ${GITHUB_SHA}
+          EOF
+          ls -lh "$STAGING"
+
+      - name: Upload ${{ matrix.name }} engine
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: ${{ runner.temp }}/bread-${{ matrix.variant }}-artifact/
+          if-no-files-found: error
+          retention-days: 30
+          compression-level: 9
+
+      - name: Collect build diagnostics
+        if: failure()
+        shell: bash
+        run: |
+          set +e
+          BUILD_DIR="build-${{ matrix.variant }}"
+          DIAG="$RUNNER_TEMP/bread-${{ matrix.variant }}-diagnostics"
+          mkdir -p "$DIAG"
+          if [[ -d "$BUILD_DIR" ]]; then
+            for file in CMakeCache.txt compile_commands.json build.log elf-header.txt elf-program-headers.txt elf-dynamic.txt disassembly.txt; do
+              [[ -s "$BUILD_DIR/$file" ]] && cp "$BUILD_DIR/$file" "$DIAG/"
+            done
+          fi
+          for file in nnue-model.sha256 simde-version.txt; do
+            [[ -s "$file" ]] && cp "$file" "$DIAG/"
+          done
+          for file in .github/workflows/android.yml CMakeLists.txt src/nnue/simd.hpp src/nnue/nnue.hpp version.txt; do
+            if [[ -s "$file" ]]; then
+              mkdir -p "$DIAG/source/$(dirname "$file")"
+              cp "$file" "$DIAG/source/$file"
+            fi
+          done
+          printf 'Variant: %s\nArchitecture: %s\nCommit: %s\nRun: %s attempt %s\n' \
+            '${{ matrix.variant }}' '${{ matrix.arch }}' "$GITHUB_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" \
+            > "$DIAG/failure-context.txt"
+
+      - name: Upload build diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bread-${{ matrix.variant }}-diagnostics-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/bread-${{ matrix.variant }}-diagnostics/
+          if-no-files-found: ignore
+          retention-days: 7
